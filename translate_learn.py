@@ -28,6 +28,11 @@ import sys
 
 batch_size = 200
 
+# Exit code used by check_outdated_articles to tell translate_learn.sh that
+# there is nothing left to translate.
+
+NOTHING_TO_TRANSLATE_EXIT_CODE = 3
+
 disclaimer = {
     "ja-JP": 'ご覧のページは、お客様の利便性のために一部機械翻訳されています。また、ドキュメントは頻繁に更新が加えられており、翻訳は未完成の部分が含まれることをご了承ください。最新情報は都度公開されておりますため、必ず英語版をご参照ください。翻訳に問題がある場合は、 <a href="mailto:support-content-jp@liferay.com">こちら</a> までご連絡ください。'
 }
@@ -430,6 +435,13 @@ def publish_translated_web_content_article(article_id, source_language, target_l
     with open(json_file, "w", encoding="utf-8") as f:
         json.dump(params, f)
 
+    if method == 'SKIP':
+        with open("%s.error" % html_file, "w", encoding="utf-8") as f:
+            f.write(str(binascii.crc32(html_content.encode("utf-8"))))
+        with open("%s.crc32" % html_file, "w", encoding="utf-8") as f:
+            f.write(str(binascii.crc32(html_content.encode("utf-8"))))
+        return
+
     if method is None:
         return
 
@@ -449,6 +461,12 @@ def publish_translated_web_content_article(article_id, source_language, target_l
             "failed to publish %s (status code: %d, data: %s)"
             % (html_file, status_code, json.dumps(response_data))
         )
+
+        if status_code == 500:
+            with open("%s.error" % html_file, "w", encoding="utf-8") as f:
+                f.write(str(binascii.crc32(html_content.encode("utf-8"))))
+            with open("%s.crc32" % html_file, "w", encoding="utf-8") as f:
+                f.write(str(binascii.crc32(html_content.encode("utf-8"))))
 
 def get_translated_title(item, web_content_titles):
     if "url" not in item:
@@ -493,6 +511,9 @@ def get_update_params(article_id, source_language, target_language, update_conte
         {},
     )
 
+    if status_code == 404:
+        return 'SKIP', None
+
     if status_code != 200:
         return None, None
 
@@ -524,25 +545,28 @@ def get_update_params(article_id, source_language, target_language, update_conte
 
     return "PUT", params
 
-def translate_learn_on_crowdin(source_language, target_language):
+def translate_learn_on_crowdin(source_language, target_language, passes=None):
     repository = get_repository(learn_domain)
 
     old_dir = os.getcwd()
     os.chdir("%s/%s" % (learn_scratch_dir, source_language[:2]))
 
-    pre_translate(repository, source_language[:2], target_language[:2])
+    pre_translate(repository, source_language[:2], target_language[:2], passes)
 
     os.chdir(old_dir)
 
 
 if __name__ == "__main__":
+    exit_code = 0
+
     try:
         actions = set(sys.argv[1:])
         logging.info(actions)
 
         if "check_outdated_articles" in actions:
             logging.info("Performing action check_outdated_articles")
-            check_outdated_articles("en-US", "web_content")
+            if len(check_outdated_articles("en-US", "web_content")) == 0:
+                exit_code = NOTHING_TO_TRANSLATE_EXIT_CODE
 
         if "copy_learn_to_local" in actions:
             logging.info("Performing action copy_learn_to_local")
@@ -552,9 +576,18 @@ if __name__ == "__main__":
             logging.info("Performing action copy_local_to_crowdin")
             copy_local_to_crowdin("en-US", "ja-JP")
 
-        if "translate_learn_on_crowdin" in actions:
-            logging.info("Performing action translate_learn_on_crowdin")
-            translate_learn_on_crowdin("en-US", "ja-JP")
+        machine_translate_actions = {
+            "machine_translate_tm": ["translation memory"],
+            "machine_translate_google": ["Google"],
+            "machine_translate_deepl": ["DeepL"],
+            "machine_translate_all": ["translation memory", "Google", "DeepL"],
+            "translate_learn_on_crowdin": ["translation memory", "Google", "DeepL"],
+        }
+
+        for action, passes in machine_translate_actions.items():
+            if action in actions:
+                logging.info("Performing action %s" % action)
+                translate_learn_on_crowdin("en-US", "ja-JP", passes)
 
         if "copy_crowdin_to_local" in actions:
             logging.info("Performing action copy_crowdin_to_local")
@@ -565,3 +598,5 @@ if __name__ == "__main__":
             copy_local_to_learn("en-US", "ja-JP")
     finally:
         save_session()
+
+    sys.exit(exit_code)

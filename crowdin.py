@@ -248,32 +248,39 @@ def get_missing_phrases_file_ids(repository, source_language, target_language):
     missing_phrases_files = {}
 
     for crowdin_file, metadata in file_info.items():
-        if metadata["phrases"] != metadata["translated"]:
+        if "id" not in metadata:
+            continue
+
+        if metadata.get("phrases", 0) != metadata.get("translated", 0):
             missing_phrases_files[metadata["id"]] = crowdin_file
 
     return missing_phrases_files
 
 
-def pre_translate(repository, source_language, target_language):
-    _, file_info = get_repository_state(repository, target_language)
+# Auto-translate passes, performed in the same order as the README:
+#   1. Translation Memory (perfect matches only)
+#   2. Google Translate
+#   3. DeepL Translator
+# Each pass only targets untranslated strings, so later passes only fill in
+# whatever the earlier passes could not.
 
-    for crowdin_file, metadata in file_info.items():
-        if metadata["phrases"] != metadata["translated"]:
-            hide_code_translations(
-                repository, source_language, target_language, crowdin_file, metadata
-            )
+pre_translate_passes = ["translation memory", "Google", "DeepL"]
 
-    translate_with_machine(
-        repository, source_language, target_language, "translation memory"
-    )
+# Machine translation engine IDs, from the Crowdin machine translation settings.
 
-    # if source_language in ["en", "ja"] and target_language in ["en", "ja"]:
-    #     translate_with_machine(repository, source_language, target_language, "DeepL")
+engine_ids = {"DeepL": 245660, "Google": 213743}
 
-    translate_with_machine(repository, source_language, target_language, "Google")
+pre_translate_poll_seconds = 10
 
 
-engines = {"DeepL": 245660, "Google": 213743, "translation memory": "tm"}
+def pre_translate(repository, source_language, target_language, passes=None):
+    if passes is None:
+        passes = pre_translate_passes
+
+    for engine_name in passes:
+        translate_with_machine(
+            repository, source_language, target_language, engine_name
+        )
 
 
 def translate_with_machine(repository, source_language, target_language, engine_name):
@@ -288,36 +295,53 @@ def translate_with_machine(repository, source_language, target_language, engine_
     if file_count == 0:
         return
 
-    engine = engines[engine_name]
+    data = {
+        "languageIds": [target_language],
+        "fileIds": list(file_ids.keys()),
+        "scope": "untranslated",
+    }
+
+    if engine_name == "translation memory":
+        data["method"] = "tm"
+        data["translateWithPerfectMatchOnly"] = True
+    else:
+        data["method"] = "mt"
+        data["engineId"] = engine_ids[engine_name]
+
+    logging.info(
+        "crowdin-api pre-translate %s %s (%d files)"
+        % (data["method"], data.get("engineId", ""), file_count)
+    )
 
     update_api_path = "/projects/%s/pre-translations" % repository.project_id
 
-    for i, file_id in enumerate(file_ids.keys()):
+    status_code, response_data = crowdin_request(update_api_path, "POST", data)
+
+    if response_data is None:
+        raise Exception(
+            "Failed to start %s pre-translation: HTTP %s" % (engine_name, status_code)
+        )
+
+    status_api_path = "/projects/%s/pre-translations/%s" % (
+        repository.project_id,
+        response_data["identifier"],
+    )
+
+    while response_data["status"] not in ["finished", "failed", "canceled"]:
         logging.info(
-            "crowdin-api pre-translate %s (%d/%d)" % (engine, i + 1, file_count)
+            "Waiting for %s pre-translation to finish (status=%s, progress=%s%%)..."
+            % (engine_name, response_data["status"], response_data.get("progress"))
         )
-        logging.info(file_ids[file_id])
+        time.sleep(pre_translate_poll_seconds)
+        status_code, new_response_data = crowdin_request(status_api_path, "GET", {})
 
-        data = {
-            "languageIds": [target_language],
-            "method": "tm" if engine == "tm" else "mt",
-            "autoApproveOption": "perfectMatchOnly",
-            "fileIds": [file_id],
-        }
+        if new_response_data is not None:
+            response_data = new_response_data
 
-        if engine != "tm":
-            data["engineId"] = engine
-
-        status_code, response_data = crowdin_request(update_api_path, "POST", data)
-
-        status_api_path = "/projects/%s/pre-translations/%s" % (
-            repository.project_id,
-            response_data["identifier"],
+    if response_data["status"] != "finished":
+        raise Exception(
+            "%s pre-translation ended with status %s"
+            % (engine_name, response_data["status"])
         )
 
-        while response_data["finishedAt"] is None:
-            logging.info(
-                f"Waiting for {engine_name} {i+1}/{file_count} to finish..."
-            )
-            time.sleep(5)
-            status_code, response_data = crowdin_request(status_api_path, "GET", {})
+    logging.info("%s pre-translation finished" % engine_name)

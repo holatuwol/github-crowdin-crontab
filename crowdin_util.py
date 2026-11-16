@@ -172,7 +172,7 @@ def crowdin_request_helper(api_path, method="GET", data=None, files=None):
 
     if r.status_code == 401:
         logging.error("Invalid bearer token accessing URL %s, please update" % request_url)
-        exit()
+        exit(1)
 
     if r.status_code >= 400:
         logging.error("HTTP Error: %s" % r.content)

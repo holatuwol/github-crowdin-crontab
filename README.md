@@ -16,6 +16,14 @@ pip install -r requirements.txt
 
 ## Translation process
 
+To sync from learn.liferay.com and run every step from checking for outdated articles through the sanity check, use:
+
+```
+./translate_learn.sh sync_and_translate
+```
+
+This stops early if there is nothing to translate and stops at the first step that fails. Afterwards, fix anything reported by `sanity_check`, do the manual translation step, and then continue from syncing back to learn.liferay.com.
+
 ### Save the current backup
 
 ```
@@ -43,34 +51,43 @@ pip install -r requirements.txt
 
 ### Machine translate the uploaded batch
 
-**Note**: You can access the page with the Auto-Translate button (https://crowdin.com/project/liferay-japan-documentation) or use the links below to directly access the Auto-Translate pages.
+Run each pass individually, in this order, checking the results in Crowdin after each one:
 
-1. Perform an initial pass using translation memory
-   * Auto-Translate (Translation Memory): https://crowdin.com/project/liferay-japan-documentation#autotranslate=tm
-     * Auto-Translation via: Translation Memory
-     * Minimum match ratio: Perfect
-     * Target languages: Japanese
-     * Scope: Untranslated strings
-     * Files: learn.liferay.com
-   * Wait for completion, which you can check on by clicking on the `queue` link in the pop-up: https://crowdin.com/project/liferay-japan-documentation/tools/pre-translation-queue
+```
+./translate_learn.sh machine_translate_tm
+./translate_learn.sh machine_translate_google
+./translate_learn.sh machine_translate_deepl
+```
 
-2. Perform a second pass using Google Translate
-   * Auto-Translate (Machine Translation): https://crowdin.com/project/liferay-japan-documentation#autotranslate=mt
-     * Auto-Translation via: Machine Translation
-     * Translation engine: Google Translate
-     * Target languages: Japanese
-     * Scope: Untranslated strings
-     * Files: learn.liferay.com
-   * Wait for completion, which you can check on by clicking on the `queue` link in the pop-up: https://crowdin.com/project/liferay-japan-documentation/tools/pre-translation-queue
+Or run all three sequentially:
 
-3. Perform a third pass using DeepL Translator:
-   * Auto-Translate (Machine Translation): https://crowdin.com/project/liferay-japan-documentation#autotranslate=mt
-     * Auto-Translation via: Machine Translation
-    * Translation engine: DeepL Translator
-    * Target languages: Japanese
-    * Scope: Untranslated strings
-    * Files: learn.liferay.com
-   * Wait for completion, which you can check on by clicking on the `queue` link in the pop-up: https://crowdin.com/project/liferay-japan-documentation/tools/pre-translation-queue
+```
+./translate_learn.sh machine_translate_all
+```
+
+Each pass waits for the Crowdin pre-translation to finish, and only targets untranslated strings in files under `learn.liferay.com` that are not yet 100% translated:
+
+1. Translation Memory (perfect matches only)
+2. Machine Translation using Google Translate
+3. Machine Translation using DeepL Translator
+
+You can watch progress in the log, or in the pre-translation queue: https://crowdin.com/project/liferay-japan-documentation/tools/pre-translation-queue
+
+<details>
+<summary>Manual equivalent (if the script fails)</summary>
+
+You can access the page with the Auto-Translate button (https://crowdin.com/project/liferay-japan-documentation) or use the links below to directly access the Auto-Translate pages.
+
+1. Auto-Translate (Translation Memory): https://crowdin.com/project/liferay-japan-documentation#autotranslate=tm
+   * Minimum match ratio: Perfect, Target languages: Japanese, Scope: Untranslated strings, Files: learn.liferay.com
+2. Auto-Translate (Machine Translation): https://crowdin.com/project/liferay-japan-documentation#autotranslate=mt
+   * Translation engine: Google Translate, Target languages: Japanese, Scope: Untranslated strings, Files: learn.liferay.com
+3. Auto-Translate (Machine Translation): https://crowdin.com/project/liferay-japan-documentation#autotranslate=mt
+   * Translation engine: DeepL Translator, Target languages: Japanese, Scope: Untranslated strings, Files: learn.liferay.com
+
+Wait for each pass to complete before starting the next one.
+
+</details>
 
 ### Sanity check the translations for unbalanced tags
 
