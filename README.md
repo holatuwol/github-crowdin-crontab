@@ -14,15 +14,25 @@ pip install -r requirements.txt
 ./translate_learn.sh load_backup
 ```
 
+`load_backup` does nothing if the local copy already exists. To replace the local copy with the latest backup, for example to pick up the translations published by the scheduled `sync_and_translate`, use:
+
+```
+./translate_learn.sh refresh_backup
+```
+
+This stops without changing anything if any article was changed locally and not yet uploaded with `upload_fixes`, and keeps the old copy if the download fails.
+
 ## Translation process
 
-To sync from learn.liferay.com and run every step from checking for outdated articles through the sanity check, use:
+To sync from learn.liferay.com and run every step from checking for outdated articles through publishing the machine translations back to learn.liferay.com (skipping the sanity check and manual translation), use:
 
 ```
 ./translate_learn.sh sync_and_translate
 ```
 
-This stops early if there is nothing to translate and stops at the first step that fails. Afterwards, fix anything reported by `sanity_check`, do the manual translation step, and then continue from syncing back to learn.liferay.com.
+This stops early if there is nothing to translate and stops at the first step that fails. Each run handles a single batch, so schedule it to run again later (for example, an hour later) to pick up the next batch. When it finishes, whether or not a step failed, it stores the backup (the same as `store_backup`) and uploads the log to `s3://${S3_BUCKET}/translate-learn/logs/`.
+
+Every action logs to `translate_learn-YYYYmmdd-HH.log` in the current directory, one file per hour. `sync_and_translate` deletes the local file once it has been uploaded.
 
 ### Save the current backup
 
@@ -89,11 +99,34 @@ Wait for each pass to complete before starting the next one.
 
 </details>
 
-### Sanity check the translations for unbalanced tags
+### Sanity check the translations
 
 ```
 ./translate_learn.sh sanity_check
 ```
+
+This sweeps through every translation already downloaded with `copy_crowdin_to_local` and reports:
+
+* Unbalanced tags (for example, a `</a>` that moved before its `<a>`), with the line and column of each one. Problems that the English source already has are not reported.
+* Articles whose `<pre>` and `<code>` blocks do not match the English source, which usually means the code was machine translated.
+
+It only reads local files, so it needs no credentials, and it exits with a non-zero code if it finds anything.
+
+### Fix translations locally
+
+To fix problems found by `sanity_check` and have the next scheduled `sync_and_translate` publish them:
+
+1. Start from the latest backup with `./translate_learn.sh refresh_backup`.
+2. Run `sanity_check`, edit the reported files under `ja/web_content`, and run `sanity_check` again to confirm.
+3. Upload the edited files:
+
+   ```
+   ./translate_learn.sh upload_fixes
+   ```
+
+   This uploads every published article that you changed to `s3://${S3_BUCKET}/translate-learn/fixes/learn.liferay.com/`, along with the version it was changed from.
+
+The next `sync_and_translate` run applies each fix (`apply_fixes`), deletes it from S3, and publishes it to learn.liferay.com. If the article changed after you made the fix, for example because it was re-translated, the fix is discarded with a warning in the log, so load the latest backup and make the fix again.
 
 ### Manually translate anything that was skipped
 

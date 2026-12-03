@@ -5,7 +5,7 @@ lib
 lib64
 pyvenv.cfg
 session.ser
-translate_learn.log
+translate_learn-*.log
 *.code-workspace
 *.tar.gz
 *.json

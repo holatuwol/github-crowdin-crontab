@@ -3,7 +3,7 @@
 SCRIPT_FOLDER=$(dirname $0)
 source ${SCRIPT_FOLDER}/bin/activate
 
-ACTION=$(printf "%s\n" load_backup store_backup retry_errors sync_and_translate check_outdated_articles copy_learn_to_local copy_local_to_crowdin hide_code_blocks machine_translate_tm machine_translate_google machine_translate_deepl machine_translate_all sanity_check copy_crowdin_to_local copy_local_to_learn | fzf --query="${1}" --select-1)
+ACTION=$(printf "%s\n" load_backup refresh_backup store_backup retry_errors sync_and_translate upload_fixes apply_fixes check_outdated_articles copy_learn_to_local copy_local_to_crowdin hide_code_blocks machine_translate_tm machine_translate_google machine_translate_deepl machine_translate_all sanity_check copy_crowdin_to_local copy_local_to_learn | fzf --query="${1}" --select-1)
 
 echo "Chose action ${ACTION}"
 
@@ -12,7 +12,7 @@ if [ "" == "${ACTION}" ]; then
 fi
 
 scriptforaction() {
-	if [ "hide_code_blocks" == "${1}" ] || [ "sanity_check" == "${1}" ]; then
+	if [ "hide_code_blocks" == "${1}" ]; then
 		echo 'crowdin_check.py'
 	else
 		echo 'translate_learn.py'
@@ -43,13 +43,53 @@ loadbackup() {
 	fi
 
 	mkdir -p "${learn_scratch_parent_dir}"
-	aws s3 --profile ${AWS_PROFILE} cp s3://${S3_BUCKET}/translate-learn/${learn_scratch_file} "${learn_scratch_parent_dir}/${learn_scratch_file}.gz"
+	aws s3 --profile ${AWS_PROFILE} cp s3://${S3_BUCKET}/translate-learn/${learn_scratch_file} "${learn_scratch_parent_dir}/${learn_scratch_file}.gz" || return $?
 
 	pushd "${learn_scratch_parent_dir}" > /dev/null
-	gunzip ${learn_scratch_file}.gz
-	7z x ${learn_scratch_file}
-	rm ${learn_scratch_file}
+	rm -f ${learn_scratch_file}
+	gunzip ${learn_scratch_file}.gz && 7z x ${learn_scratch_file}
+	local status=$?
+	rm -f ${learn_scratch_file} ${learn_scratch_file}.gz
 	popd > /dev/null
+
+	return ${status}
+}
+
+# Replaces the local copy with the latest backup, for example to pick up the
+# translations published by the scheduled sync_and_translate. Refuses to run if
+# any article was changed locally and not yet uploaded with upload_fixes.
+
+refreshbackup() {
+	local old_scratch_dir="${learn_scratch_dir}.old"
+
+	if [ -d "${learn_scratch_dir}" ]; then
+		if ! runaction check_local_fixes; then
+			echo 'Some articles were changed locally, run upload_fixes first' | writelog
+			return 1
+		fi
+
+		rm -rf "${old_scratch_dir}"
+		mv "${learn_scratch_dir}" "${old_scratch_dir}"
+	fi
+
+	loadbackup
+	local status=$?
+
+	# Keep the old copy if the download failed, so there is still a copy to
+	# work with.
+
+	if [ ${status} -ne 0 ]; then
+		echo "Failed to load backup (exit code ${status}), keeping the old copy" | writelog
+		rm -rf "${learn_scratch_dir}"
+
+		if [ -d "${old_scratch_dir}" ]; then
+			mv "${old_scratch_dir}" "${learn_scratch_dir}"
+		fi
+
+		return ${status}
+	fi
+
+	rm -rf "${old_scratch_dir}"
 }
 
 storebackup() {
@@ -61,9 +101,13 @@ storebackup() {
 
 	aws s3 --profile ${AWS_PROFILE} cp "${learn_scratch_dir}.7z.gz" "s3://${S3_BUCKET}/translate-learn/${learn_scratch_file}" --metadata-directive REPLACE --content-encoding gzip
 
+	local upload_status=$?
+
 	rm "${learn_scratch_dir}.7z.gz"
 
 	rm "${learn_scratch_dir}.7z"
+
+	return ${upload_status}
 }
 
 retryerrors() {
@@ -138,13 +182,20 @@ fi
 # Must match NOTHING_TO_TRANSLATE_EXIT_CODE in translate_learn.py
 NOTHING_TO_TRANSLATE_EXIT_CODE=3
 
+# One log file per hour. sync_and_translate deletes it after uploading it.
+log_file="translate_learn-$(date +%Y%m%d-%H).log"
+
+writelog() {
+	tee -a "${log_file}"
+}
+
 runaction() {
 	local action="${1}"
 	local script="$(scriptforaction "${action}")"
 
-	echo '----------------------------------------------------------------' | tee -a translate_learn.log
-	date | tee -a translate_learn.log
-	echo "Running action ${action} using script ${script}" | tee -a translate_learn.log
+	echo '----------------------------------------------------------------' | writelog
+	date | writelog
+	echo "Running action ${action} using script ${script}" | writelog
 
 	learn_domain="${learn_domain}" \
 	learn_group_id="${learn_group_id}" \
@@ -154,17 +205,28 @@ runaction() {
 	crowdin_username="${crowdin_username}" \
 	crowdin_password="${crowdin_password}" \
 	crowdin_bearer_token="${crowdin_bearer_token}" \
-		python -u "${script}" "${action}" 2>&1 | tee -a translate_learn.log
+	S3_BUCKET="${S3_BUCKET}" \
+	AWS_PROFILE="${AWS_PROFILE}" \
+		python -u "${script}" "${action}" 2>&1 | writelog
 
 	return ${PIPESTATUS[0]}
 }
 
-# Syncs the latest articles from learn.liferay.com, uploads any outdated ones to
-# Crowdin, machine translates them, and finishes with a sanity check, stopping
-# at the first step that fails.
+uploadlog() {
+	aws s3 --profile ${AWS_PROFILE} cp "${log_file}" "s3://${S3_BUCKET}/translate-learn/logs/${log_file}" && \
+		rm "${log_file}"
+}
 
-syncandtranslate() {
+# Applies any fixes uploaded with upload_fixes, syncs the latest articles from
+# learn.liferay.com, uploads any outdated ones to Crowdin, machine translates
+# them, and publishes the translations back to learn.liferay.com, stopping at
+# the first step that fails. Each run handles one batch, so schedule it to run
+# again later to pick up the next batch.
+
+translateonebatch() {
 	local status
+
+	runaction apply_fixes || return $?
 
 	# Check if we need to translate anything
 
@@ -173,8 +235,12 @@ syncandtranslate() {
 	status=$?
 
 	if [ ${status} -eq ${NOTHING_TO_TRANSLATE_EXIT_CODE} ]; then
-		echo 'No outdated articles, nothing to translate' | tee -a translate_learn.log
-		return 0
+		echo 'No outdated articles, nothing to translate' | writelog
+
+		# Still publish any applied fixes
+
+		runaction copy_local_to_learn
+		return $?
 	elif [ ${status} -ne 0 ]; then
 		return ${status}
 	fi
@@ -185,13 +251,49 @@ syncandtranslate() {
 	runaction hide_code_blocks || return $?
 	runaction machine_translate_all || return $?
 
-	# Sanity check
+	# Sync translations back to learn.liferay.com
 
-	runaction sanity_check
+	runaction copy_crowdin_to_local || return $?
+	runaction copy_local_to_learn
+}
+
+# Runs translateonebatch, then uploads the backup and the log to S3,
+# even if a step failed, so that the log is available to see what went wrong.
+
+syncandtranslate() {
+	local status
+	local backup_status
+
+	translateonebatch
+	status=$?
+
+	echo '----------------------------------------------------------------' | writelog
+	date | writelog
+	echo "Storing backup" | writelog
+
+	storebackup 2>&1 | writelog
+	backup_status=${PIPESTATUS[0]}
+
+	if [ ${backup_status} -ne 0 ]; then
+		echo "Failed to store backup (exit code ${backup_status})" | writelog
+	fi
+
+	echo "Finished with exit code ${status}" | writelog
+
+	uploadlog || echo "Failed to upload log, left at ${log_file}"
+
+	if [ ${status} -ne 0 ]; then
+		return ${status}
+	fi
+
+	return ${backup_status}
 }
 
 if [ "load_backup" == "${ACTION}" ]; then
 	loadbackup
+	exit $?
+elif [ "refresh_backup" == "${ACTION}" ]; then
+	refreshbackup
 	exit $?
 elif [ "store_backup" == "${ACTION}" ]; then
 	storebackup

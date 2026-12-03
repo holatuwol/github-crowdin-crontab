@@ -20,41 +20,11 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
-valid_tag_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:_-"
-
-
 # Clear out code translations
 
 env = load_dotenv()
 
 learn_domain = os.getenv("learn_domain")
-
-def check_pre_translations(
-    repository,
-    source_language,
-    target_language,
-    force=False,
-):
-    file_info = get_crowdin_file_info(repository, target_language)
-
-    for file_name, file_metadata in file_info.items():
-        api_path = "/projects/%s/languages/%s/translations" % (
-            repository.project_id,
-            target_language,
-        )
-
-        pagination_data = {"fileId": file_metadata["id"], "offset": 0, "limit": 500}
-
-        status_code, response_data = crowdin_request(api_path, "GET", pagination_data)
-
-        for item in response_data:
-            if is_malformed_translation(item["data"]["text"]):
-                print(
-                    "https://crowdin.com/translate/liferay-japan-documentation/%s/en-%s#%s"
-                    % (file_metadata["id"], target_language, item["data"]["stringId"])
-                )
-                print(item["data"]["text"])
-                print()
 
 
 def hide_code_translations(
@@ -84,53 +54,6 @@ def hide_code_translations(
             set_translation_hidden(repository, project_id, string_id, True)
         else:
             set_translation_hidden(repository, project_id, string_id, False)
-
-    return False
-
-
-def is_malformed_translation(text):
-    open_tags = []
-
-    i = 0
-    max_i = len(text)
-
-    while i < max_i:
-        if text[i] != "<":
-            i = i + 1
-            continue
-
-        if text[i + 1] == "/":
-            if len(open_tags) == 0:
-                return True
-
-            j = i + 2
-
-            while j < max_i:
-                if text[j] in valid_tag_chars:
-                    j = j + 1
-                    continue
-
-                tag_name = text[i + 2 : j]
-                if tag_name != open_tags[-1]:
-                    return True
-
-                open_tags.pop()
-                break
-
-            i = j + 1
-        else:
-            j = i + 1
-
-            while j < max_i:
-                if text[j] in valid_tag_chars:
-                    j = j + 1
-                    continue
-
-                tag_name = text[i + 1 : j]
-                open_tags.append(tag_name)
-                break
-
-            i = j + 1
 
     return False
 
@@ -171,7 +94,5 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == 'hide_code_blocks':
             process_code_translations(repository, 'en', 'ja')
-        elif sys.argv[1] == 'sanity_check':
-            check_pre_translations(repository, 'en', 'ja')
     finally:
         save_session()

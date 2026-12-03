@@ -3,6 +3,7 @@
 import binascii
 
 from bs4 import BeautifulSoup
+import collections
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from crowdin import (
     crowdin_download_translations,
@@ -18,6 +19,7 @@ from crowdin_util import (
 )
 import datetime
 from dotenv import load_dotenv
+from html.parser import HTMLParser
 import json
 import logging
 import os
@@ -44,6 +46,8 @@ client_id = os.getenv("client_id")
 client_secret = os.getenv("client_secret")
 learn_group_id = os.getenv("learn_group_id")
 learn_scratch_dir = os.getenv("learn_scratch_dir")
+s3_bucket = os.getenv("S3_BUCKET")
+aws_profile = os.getenv("AWS_PROFILE")
 
 learn_url = (
     f"http://{learn_domain}"
@@ -316,6 +320,297 @@ def copy_local_to_learn(source_language, target_language):
     os.chdir(old_dir)
 
 
+def get_code_blocks(html_file):
+    with open(html_file, "r", encoding="utf-8") as f:
+        document = BeautifulSoup(f.read(), features="html.parser")
+
+    # Skip code elements nested inside pre elements, since the pre element
+    # already covers their text. Whitespace is collapsed, so that spacing
+    # changes from the Crowdin round trip are not reported.
+
+    return [
+        " ".join(element.get_text().split())
+        for element in document.find_all(["pre", "code"])
+        if element.name == "pre" or element.find_parent("pre") is None
+    ]
+
+
+# Elements that never have a closing tag
+
+void_elements = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+    "param", "source", "track", "wbr",
+}
+
+
+class TagBalanceParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.open_tags = []
+        self.issues = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in void_elements:
+            self.open_tags.append((tag, self.getpos()))
+
+    def handle_endtag(self, tag):
+        if tag in void_elements:
+            return
+
+        if len(self.open_tags) > 0 and self.open_tags[-1][0] == tag:
+            self.open_tags.pop()
+            return
+
+        if tag not in [open_tag for open_tag, _ in self.open_tags]:
+            self.issues.append(("unexpected </%s>" % tag, self.getpos()))
+            return
+
+        while self.open_tags[-1][0] != tag:
+            open_tag, position = self.open_tags.pop()
+            self.issues.append(("unclosed <%s>" % open_tag, position))
+
+        self.open_tags.pop()
+
+
+def get_tag_issues(html_file):
+    parser = TagBalanceParser()
+
+    with open(html_file, "r", encoding="utf-8") as f:
+        parser.feed(f.read())
+
+    parser.close()
+
+    return parser.issues + [
+        ("unclosed <%s>" % open_tag, position) for open_tag, position in parser.open_tags
+    ]
+
+
+def check_translations(source_language, target_language):
+    # Sweeps through every translation already downloaded from Crowdin and
+    # reports any with unbalanced tags, or whose code and pre blocks do not
+    # match the source article, which usually means that the code was
+    # machine translated.
+
+    source_folder = "%s/%s/web_content" % (learn_scratch_dir, source_language)
+    target_folder = "%s/%s/web_content" % (learn_scratch_dir, target_language)
+
+    html_file_names = sorted(
+        x
+        for x in os.listdir(target_folder)
+        if x[-5:] == ".html" and os.path.exists("%s/%s" % (source_folder, x))
+    )
+
+    unbalanced_count = 0
+    mismatched_count = 0
+
+    for html_file_name in html_file_names:
+        source_file = "%s/%s" % (source_folder, html_file_name)
+        target_file = "%s/%s" % (target_folder, html_file_name)
+
+        # Some source articles already have unbalanced tags, so only report
+        # the issues that the translation added.
+
+        source_issues = collections.Counter(
+            issue for issue, _ in get_tag_issues(source_file)
+        )
+
+        target_issues = []
+
+        for issue, position in get_tag_issues(target_file):
+            if source_issues[issue] > 0:
+                source_issues[issue] = source_issues[issue] - 1
+            else:
+                target_issues.append((issue, position))
+
+        if len(target_issues) > 0:
+            unbalanced_count = unbalanced_count + 1
+
+            logging.warning("Unbalanced tags in %s" % target_file)
+
+            for issue, (line, column) in target_issues:
+                logging.warning("  line %d, column %d: %s" % (line, column + 1, issue))
+
+        source_blocks = get_code_blocks(source_file)
+        target_blocks = get_code_blocks(target_file)
+
+        if source_blocks == target_blocks:
+            continue
+
+        mismatched_count = mismatched_count + 1
+
+        logging.warning("Code blocks do not match for %s" % target_file)
+
+        if len(source_blocks) != len(target_blocks):
+            logging.warning(
+                "  %d code blocks in the source, %d in the translation"
+                % (len(source_blocks), len(target_blocks))
+            )
+
+        for source_block, target_block in zip(source_blocks, target_blocks):
+            if source_block != target_block:
+                logging.warning("  source:      %s" % source_block[:200])
+                logging.warning("  translation: %s" % target_block[:200])
+
+                if len(source_blocks) != len(target_blocks):
+                    break
+
+    logging.info(
+        "%d out of %d translations have unbalanced tags"
+        % (unbalanced_count, len(html_file_names))
+    )
+
+    logging.info(
+        "%d out of %d translations have code blocks that do not match the source"
+        % (mismatched_count, len(html_file_names))
+    )
+
+    return unbalanced_count == 0 and mismatched_count == 0
+
+
+# Manual fixes to translations are uploaded to S3 with upload_fixes, and then
+# applied by the next sync_and_translate run with apply_fixes, so that they are
+# published to learn without needing to replace the whole backup. Each fix
+# records the hash of the article it was made against, so that a fix made
+# against an older copy of the article does not undo a newer translation.
+
+def get_s3_client():
+    import botocore.session
+
+    return botocore.session.Session(profile=aws_profile or None).create_client("s3")
+
+
+def get_fixes_prefix():
+    return "translate-learn/fixes/%s/" % learn_domain
+
+
+def get_local_fixes(target_language):
+    # Returns every published article that was changed locally and not yet
+    # uploaded with upload_fixes, as (html_file, base_hash, content, new_hash).
+
+    target_folder = "%s/%s/web_content" % (learn_scratch_dir, target_language[:2])
+    local_fixes = []
+
+    for html_file_name in sorted(x for x in os.listdir(target_folder) if x[-5:] == ".html"):
+        html_file = "%s/%s" % (target_folder, html_file_name)
+        hash_file = "%s.crc32" % html_file
+
+        # Without a hash, the article was never published, so there is
+        # nothing to say which version the fix was made against.
+
+        if not os.path.exists(hash_file):
+            continue
+
+        with open(hash_file, "r", encoding="utf-8") as f:
+            base_hash = f.read()
+
+        with open(html_file, "rb") as f:
+            content = f.read()
+
+        new_hash = str(binascii.crc32(content))
+
+        if base_hash != new_hash:
+            local_fixes.append((html_file, base_hash, content, new_hash))
+
+    return local_fixes
+
+
+def upload_fixes(target_language):
+    client = get_s3_client()
+    local_fixes = get_local_fixes(target_language)
+
+    for html_file, base_hash, content, new_hash in local_fixes:
+        client.put_object(
+            Bucket=s3_bucket,
+            Key=get_fixes_prefix() + os.path.basename(html_file),
+            Body=content,
+            ContentType="text/html; charset=utf-8",
+            Metadata={"base-crc32": base_hash},
+        )
+
+        # Treat the uploaded version as the new base, so that the fix is not
+        # uploaded again, and so that a later fix to the same article is
+        # checked against this one.
+
+        with open("%s.crc32" % html_file, "w", encoding="utf-8") as f:
+            f.write(new_hash)
+
+        logging.info("Uploaded fix for %s" % html_file)
+
+    logging.info("Uploaded %d fixes" % len(local_fixes))
+
+
+def check_local_fixes(target_language):
+    local_fixes = get_local_fixes(target_language)
+
+    for html_file, _, _, _ in local_fixes:
+        logging.warning("Changed locally but not uploaded: %s" % html_file)
+
+    return len(local_fixes) == 0
+
+
+def delete_fix(client, key, etag):
+    import botocore.exceptions
+
+    # Only delete the fix if it was not uploaded again while it was being
+    # applied, so that the newer upload is applied by the next run.
+
+    try:
+        client.delete_object(Bucket=s3_bucket, Key=key, IfMatch=etag)
+    except botocore.exceptions.ClientError as e:
+        if e.response["Error"]["Code"] != "PreconditionFailed":
+            raise
+
+        logging.info("Fix %s was uploaded again, leaving it for the next run" % key)
+
+
+def apply_fixes(target_language):
+    target_folder = "%s/%s/web_content" % (learn_scratch_dir, target_language[:2])
+    client = get_s3_client()
+    prefix = get_fixes_prefix()
+
+    keys = [
+        item["Key"]
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=s3_bucket, Prefix=prefix)
+        for item in page.get("Contents", [])
+    ]
+
+    logging.info("%d fixes to apply" % len(keys))
+
+    for key in keys:
+        html_file_name = key[len(prefix):]
+        html_file = "%s/%s" % (target_folder, html_file_name)
+
+        if html_file_name.find("/") != -1 or html_file_name[-5:] != ".html" or not os.path.exists(html_file):
+            logging.warning("Ignoring fix %s, which does not match a translated article" % key)
+            continue
+
+        response = client.get_object(Bucket=s3_bucket, Key=key)
+        content = response["Body"].read()
+        etag = response["ETag"]
+        base_hash = response["Metadata"].get("base-crc32")
+
+        with open(html_file, "rb") as f:
+            current_content = f.read()
+
+        if current_content == content:
+            logging.info("Fix for %s was already applied" % html_file)
+        elif base_hash is not None and base_hash != str(binascii.crc32(current_content)):
+            logging.warning(
+                "Discarding fix for %s, because the article changed after the fix was made. "
+                "Load the latest backup and make the fix again." % html_file
+            )
+        else:
+            if base_hash is None:
+                logging.warning("Fix %s has no base hash, applying it without checking" % key)
+
+            with open(html_file, "wb") as f:
+                f.write(content)
+
+            logging.info("Applied fix for %s" % html_file)
+
+        delete_fix(client, key, etag)
+
+
 def check_outdated_articles(language, subfolder):
     language_folder = "%s/%s/%s" % (learn_scratch_dir, language[:2], subfolder)
     outdated_articles = []
@@ -567,6 +862,24 @@ if __name__ == "__main__":
             logging.info("Performing action check_outdated_articles")
             if len(check_outdated_articles("en-US", "web_content")) == 0:
                 exit_code = NOTHING_TO_TRANSLATE_EXIT_CODE
+
+        if "sanity_check" in actions:
+            logging.info("Performing action sanity_check")
+            if not check_translations("en", "ja"):
+                exit_code = 1
+
+        if "upload_fixes" in actions:
+            logging.info("Performing action upload_fixes")
+            upload_fixes("ja-JP")
+
+        if "check_local_fixes" in actions:
+            logging.info("Performing action check_local_fixes")
+            if not check_local_fixes("ja-JP"):
+                exit_code = 1
+
+        if "apply_fixes" in actions:
+            logging.info("Performing action apply_fixes")
+            apply_fixes("ja-JP")
 
         if "copy_learn_to_local" in actions:
             logging.info("Performing action copy_learn_to_local")
