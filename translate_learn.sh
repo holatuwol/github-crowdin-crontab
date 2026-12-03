@@ -3,6 +3,8 @@
 SCRIPT_FOLDER=$(dirname $0)
 source ${SCRIPT_FOLDER}/bin/activate
 
+source .op_token
+
 ACTION=$(printf "%s\n" load_backup refresh_backup store_backup retry_errors sync_and_translate upload_fixes apply_fixes check_outdated_articles copy_learn_to_local copy_local_to_crowdin hide_code_blocks machine_translate_tm machine_translate_google machine_translate_deepl machine_translate_all sanity_check copy_crowdin_to_local copy_local_to_learn | fzf --query="${1}" --select-1)
 
 echo "Chose action ${ACTION}"
