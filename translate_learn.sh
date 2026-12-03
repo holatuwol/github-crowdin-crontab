@@ -5,6 +5,16 @@ source ${SCRIPT_FOLDER}/bin/activate
 
 source .op_token
 
+if [ "" == "${OP_SERVICE_ACCOUNT_TOKEN}" ]; then
+	echo 'Service account token not set'
+	exit 1
+fi
+
+if [ "" == "${OP_SERVICE_ACCOUNT_VAULT}" ]; then
+	echo 'Service account vault not set'
+	exit 1
+fi
+
 ACTION=$(printf "%s\n" load_backup refresh_backup store_backup retry_errors sync_and_translate upload_fixes apply_fixes check_outdated_articles copy_learn_to_local copy_local_to_crowdin hide_code_blocks machine_translate_tm machine_translate_google machine_translate_deepl machine_translate_all sanity_check copy_crowdin_to_local copy_local_to_learn | fzf --query="${1}" --select-1)
 
 echo "Chose action ${ACTION}"
@@ -129,20 +139,6 @@ else
 	learn_scratch_file="learn-uat.liferay.com.7z"
 fi
 
-op() {
-	if [ -f /usr/bin/op ]; then
-		OP_BINARY='/usr/bin/op'
-	elif [ "" != "${WINDOWS_HOME}" ]; then
-		OP_BINARY="$(find "${WINDOWS_HOME}/AppData/Local/Microsoft/WinGet/Packages/" -name op.exe)"
-	fi
-
-	if [ "" != "${OP_BINARY}" ]; then
-		"${OP_BINARY}" "$@"
-	else
-		echo 'Unable to find 1Password CLI'
-	fi
-}
-
 client_id=""
 client_secret=""
 
@@ -162,23 +158,18 @@ elif [ "${SCRIPT}" == "crowdin_check.py" ] || [[ ${ACTION} == *crowdin* ]] || [[
 	needs_crowdin_credentials=true
 fi
 
-if [ "true" == "${needs_learn_credentials}" ] || [ "true" == "${needs_crowdin_credentials}" ]; then
-	op signin
-	op whoami
-fi
-
 if [ "true" == "${needs_learn_credentials}" ]; then
 	if [ "${learn_domain}" == "learn.liferay.com" ]; then
-		client_id="$(op item get "Liferay Learn Japan OAuth2 PRD" --fields "Client ID")"
-		client_secret="$(op item get "Liferay Learn Japan OAuth2 PRD" --fields "Client Secret")"
+		client_id="$(op item get --vault "${OP_SERVICE_ACCOUNT_VAULT}" "Liferay Learn Japan OAuth2 PRD" --fields "Client ID")"
+		client_secret="$(op item get --vault "${OP_SERVICE_ACCOUNT_VAULT}" "Liferay Learn Japan OAuth2 PRD" --fields "Client Secret")"
 	else
-		client_id="$(op item get "OAuth2 learn-uat.liferay.com" --fields username)"
-		client_secret="$(op item get "OAuth2 learn-uat.liferay.com" --fields credential --reveal)"
+		client_id="$(op item get --vault "${OP_SERVICE_ACCOUNT_VAULT}" "OAuth2 learn-uat.liferay.com" --fields username)"
+		client_secret="$(op item get --vault "${OP_SERVICE_ACCOUNT_VAULT}" "OAuth2 learn-uat.liferay.com" --fields credential --reveal)"
 	fi
 fi
 
 if [ "true" == "${needs_crowdin_credentials}" ]; then
-	crowdin_bearer_token="$(op item get "Crowdin Account Key v2" --fields "credential" --reveal)"
+	crowdin_bearer_token="$(op item get --vault "${OP_SERVICE_ACCOUNT_VAULT}" "Crowdin Account Key v2" --fields "credential" --reveal)"
 fi
 
 # Must match NOTHING_TO_TRANSLATE_EXIT_CODE in translate_learn.py
