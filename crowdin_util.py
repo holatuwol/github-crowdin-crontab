@@ -395,7 +395,14 @@ def get_repositories():
 
 def get_repository(domain):
     all_repositories = get_repositories()
-    return [x for x in all_repositories if x.dest_folder == domain][0]
+    matching_repositories = [x for x in all_repositories if x.dest_folder == domain]
+
+    if len(matching_repositories) == 0:
+        raise ValueError(
+            "No repository in repositories.csv matches %s with an existing git_root" % domain
+        )
+
+    return matching_repositories[0]
 
 
 def get_repository_helper(
@@ -409,7 +416,10 @@ def get_repository_helper(
 ):
     crowdin_single_folder = project_folder
 
+    git_root = os.path.expanduser(git_root)
+
     if not os.path.isdir(git_root):
+        logging.warning("Skipping repository %s: %s does not exist" % (project_folder, git_root))
         return None
 
     project_api_keys = [

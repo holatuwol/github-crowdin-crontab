@@ -117,7 +117,7 @@ retryerrors() {
 	find ${learn_scratch_dir} -name '*.error'
 }
 
-learn_scratch_parent_dir="/home/me/dev/translate-learn"
+learn_scratch_parent_dir="${HOME}/dev/translate-learn"
 
 if [ "${learn_domain}" == "learn.liferay.com" ]; then
 	learn_group_id='23484947'
